@@ -160,8 +160,8 @@ insert_into_table_from_query <- function(
 #' @examples
 #' \dontrun{
 #' conn <- connect_oracle()
-#' check_output_table_name("MA_TABLE", conn)  # OK
-#' check_output_table_name("ma_table", conn)  # Erreur : doit être en majuscules
+#' check_output_table_name("MA_TABLE", conn) # OK
+#' check_output_table_name("ma_table", conn) # Erreur : doit être en majuscules
 #' }
 #' @export
 #' @family utils
@@ -331,4 +331,170 @@ write_oracle_table_by_batch <- function(
         )
       }
     })
+}
+
+#' extraction des types par de données par colonne
+#' @description
+#' Fonction pour récupérer le type d'une (ou plusieurs) colonne(s)
+#' Utilisé pour faire des UNION ALL entre des tables avec des colonnes
+#' `NULL`
+#'
+#' @param tables character vector nom des tables utilisés
+#'
+#' @param columns character vector des colonnes supplémentaires
+#'
+#' @return list de noms de colonnes avec leur type associé
+#' @export
+#' @family utils
+get_columns_type <- function(
+  tables,
+  columns
+) {
+  columns_types <- character(0)
+  for (column in columns) {
+    table_with_column <- purrr::detect(
+      tables,
+      function(table) column %in% colnames(table)
+    )
+    if (is.null(table_with_column)) {
+      print(glue::glue("la colonne {column} n'est retrouvé dans aucune table"))
+      next
+    }
+    empty_column <- table_with_column |>
+      dplyr::select(dplyr::all_of(column)) |>
+      utils::head(0) |>
+      dplyr::collect()
+    columns_types[column] <- class(empty_column[[column]])[1]
+  }
+  columns_types
+}
+
+#' Identifications des jumeaux de même sexe
+#'
+#' @description
+#' En cas d'utilisation simultanée des bases PMSI et DCIR:
+#' les jumeaux de même sexe n'étant pas distinguable dans le PMSI,
+#' nous les supprimons avec le param `keep_twin` dans la fonction
+#' `extract_ccam_acte`
+#' Cette fonction ne prend en entrée la même table `patients_ids_table`
+#' que les autres fonctions et peut donc servir à trier une cohorte
+#' avant d'appeler une fonction afin de n'extraire sans les jumeaux
+#' de même sexe
+#' Cette fonction identifie donc les jumeaux de même sexe (un BEN_NIR_PSA
+#' associé à plusieurs rang gemellaire), ces patients sont donc à exclure
+#' (outer join par exemple) des analyses
+#'
+#' @param conn DBI connection. Une connexion à la base de données Oracle.
+#'
+#' @param nir_filter lazy table avec colonne `BEN_NIR_PSA`
+#'
+#' @return lazy table avec colonne `BEN_NIR_PSA` et variable
+#' @export
+#' @family utils
+
+get_nir_same_sex_twins <- function(
+  conn,
+  nir_filter = NULL
+) {
+  ir_ben_r <- tbl_oracle(conn, "IR_BEN_R") |>
+    dplyr::select(BEN_NIR_PSA, BEN_RNG_GEM)
+  ir_ben_r_arc <- tbl_oracle(conn, "IR_BEN_R_ARC")
+  if (!is.null(ir_ben_r_arc)) {
+    ir_ben_r <- ir_ben_r |>
+      dplyr::union_all(
+        ir_ben_r_arc |>
+          dplyr::select(BEN_NIR_PSA, BEN_RNG_GEM)
+      )
+  }
+  if (!is.null(nir_filter)) {
+    ir_ben_r <- ir_ben_r |>
+      dplyr::semi_join(
+        nir_filter |>
+          dplyr::select(BEN_NIR_PSA),
+        by = "BEN_NIR_PSA"
+      )
+  }
+  ir_ben_r |>
+    dplyr::group_by(BEN_NIR_PSA) |>
+    dplyr::summarise(
+      NB_RNG_GEM = dplyr::n_distinct(BEN_RNG_GEM),
+      .groups = "drop"
+    ) |>
+    dplyr::filter(NB_RNG_GEM > 1L) |>
+    dplyr::mutate(TOP_JUMEAUX = 1L) |>
+    dplyr::select(BEN_NIR_PSA, TOP_JUMEAUX)
+}
+
+#' Filtres "qualité" à appliquer aux tables PMSI
+#' (cf. https://documentation-snds.health-data-hub.fr/snds/fiches/2023-12-11_synthese_filtres_snds_v1.html#pmsi) #nolint
+#' @description
+#' Fonction permettant d'appliquer les filtres qualités aux tables PMSI :
+#' - Retirer les FINESS doublons (MCO et SSR)
+#' - TABLE C : valeurs 0 sur `NIR_RET`, `NAI_RET`, `SEX_RET`, `SEJ_RET`,
+#' `FHO_RET`, `PMS_RET`, `DAT_RET`, `COH_NAI_RET` et `COH_SEX_RET`
+#' - TABLE CSTC : valeurs 0 sur `NIR_RET`, `NAI_RET`, `SEX_RET`,
+#' `ENT_DAT_RET` et `IAS_RET`
+#' - TABLE MCO_B : GHM en erreur `GRG_GHM NOT LIKE ‘90%’``
+#' - TABLE SSR_B : idem `GRG_GME NOT LIKE '90%'` + `TYP_GEN_RHA IN ('0', '4')`
+#' + Exclusion des RHA années n-1 (dupliqué)
+#'
+#' @param table lazy table La table PMSI
+#'
+#' @param source character Le champ PMSI ("MCO", "SSR", "RIP" ou "HAD")
+#'
+#' @param table_suffix character Le type de table ("C", "CSTC", "B", ...)
+#'
+#' @param year integer L'année de la table
+#'
+#' @return lazy table La table filtrée
+#' @export
+#' @family utils
+
+filter_pmsi_quality <- function(table, source, table_suffix, year) {
+  if (table_suffix == "C") {
+    table <- table |>
+      dplyr::filter(
+        NIR_RET == "0",
+        NAI_RET == "0",
+        SEX_RET == "0",
+        SEJ_RET == "0",
+        FHO_RET == "0",
+        PMS_RET == "0"
+      )
+    if (year >= 2013) {
+      table <- table |>
+        dplyr::filter(DAT_RET == "0", COH_NAI_RET == "0", COH_SEX_RET == "0")
+    }
+    if (source %in% c("MCO", "SSR")) {
+      table <- table |>
+        dplyr::filter(!(ETA_NUM %in% FINESS_DOUBLONS))
+    }
+  } else if (table_suffix == "CSTC") {
+    table <- table |>
+      dplyr::filter(
+        NIR_RET == "0",
+        NAI_RET == "0",
+        SEX_RET == "0",
+        ENT_DAT_RET == "0",
+        IAS_RET == "0"
+      )
+  } else if (table_suffix == "B" && source == "MCO") {
+    table <- table |>
+      dplyr::filter(!(GRG_GHM %like% "90%"))
+  } else if (table_suffix == "B" && source == "SSR") {
+    if (year >= 2013) {
+      table <- table |>
+        dplyr::filter(!(GRG_GME %like% "90%"))
+    }
+    if (year >= 2015) {
+      table <- table |>
+        dplyr::filter(TYP_GEN_RHA %in% c("0", "4"))
+    }
+    moi_ann_condition <- glue::glue(
+      "SUBSTR(MOI_ANN, LENGTH(MOI_ANN) - 3, 4) = '{year}'"
+    )
+    table <- table |>
+      dplyr::filter(dbplyr::sql(moi_ann_condition))
+  }
+  table
 }

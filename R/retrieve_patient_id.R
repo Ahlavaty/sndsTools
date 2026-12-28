@@ -100,7 +100,7 @@ retrieve_psa <- function(
   # Assessment of exclusion criteria
   result <- idt_psa |>
     dplyr::distinct()
-  #nolint start
+  # nolint start
   # TODO: For now I drop the computations of the indicators and leave it to the user to compute them if needed.
   # |> dplyr::group_by(!!!rlang::syms(psa_key)) |>
   # dplyr::mutate(
@@ -326,4 +326,120 @@ retrieve_all_psa_from_psa <- function(
     check_arc_table = check_arc_table,
     conn = conn
   )
+}
+
+# nolint start
+#' recuperation des idt_ano unique à partie des nir_psa
+#' @description
+#' associe à chaque `BEN_NIR_PSA`(ou couple `BEN_NIR_PSA` + `BEN_RNG_GEM`)
+#' un seul `BEN_IDT_ANO`
+#' Rajoute une colonne `BEN_IDT_ANO` à une extraction
+#' `BEN_IDT_ANO` est pris dans `IR_BEN_R` en priorité puis dans `IR_BEN_R_ARC`
+#' si absente de `IR_BEN_R`
+#'
+#' @param conn DBI connection
+#' @param ben_table_name Character Optionnel. Nom d'une table Oracle comprenant
+#' au moins la variable `BEN_NIR_PSA` (et `BEN_RNG_GEM` si
+#' `use_rng_gem = TRUE`)
+#' @param use_rng_gem Logical Optionnel. Si TRUE, la clé est le couple
+#' `BEN_NIR_PSA` + `BEN_RNG_GEM` ==> jointure avec le DCIR
+#' Si FALSE la clé est `BEN_NIR_PSA` seul ==> jointure avec le PMSI
+#' @param check_arc_table Logical Optionnel. par défaut la table
+#' `IR_BEN_R_ARC` est consultée pour les clés absentes d'`IR_BEN_R`
+#' @param conn DBI connection Optionnel Une connexion à la base de données
+#' Oracle. Si non fournie, une connexion est établie par défaut.
+#' @return Une lazy table avec les colonnes `BEN_NIR_PSA` (, `BEN_RNG_GEM`) et
+#' `BEN_IDT_ANO`, une ligne par clé.
+#'
+#' @examples
+#' \dontrun{
+#' # BEN_IDT_ANO pour les actes du PMSI (clé NIR_ANO_17 = BEN_NIR_PSA)
+#' actes_pmsi |>
+#'   dplyr::left_join(
+#'     retrieve_unique_idt_from_psa(conn = conn),
+#'     by = c("NIR_ANO_17" = "BEN_NIR_PSA")
+#'   )
+#' # BEN_IDT_ANO pour une table Oracle de BEN_NIR_PSA + BEN_RNG_GEM
+#' retrieve_unique_idt_from_psa(
+#'   ben_table_name = "PSA_SAMP_2",
+#'   use_rng_gem = TRUE,
+#'   conn = conn
+#' )
+#' }
+#' @export
+#' @family utils
+# nolint end
+retrieve_unique_idt_from_psa <- function(
+  ben_table_name = NULL,
+  use_rng_gem = FALSE,
+  check_arc_table = TRUE,
+  conn = NULL
+) {
+  # Check if a connection is provided
+  if (is.null(conn)) {
+    conn <- connect_oracle()
+  }
+
+  stopifnot(
+    is.null(ben_table_name) || is.character(ben_table_name),
+    is.logical(use_rng_gem),
+    is.logical(check_arc_table)
+  )
+
+  keys <- c("BEN_NIR_PSA", if (use_rng_gem) "BEN_RNG_GEM")
+
+  if (!is.null(ben_table_name)) {
+    ben_table <- dplyr::tbl(conn, ben_table_name)
+    missing_keys <- setdiff(keys, colnames(ben_table))
+    if (length(missing_keys) > 0) {
+      stop(glue::glue(
+        "ben_table_name doit contenir {paste(missing_keys, collapse = ', ')}"
+      ))
+    }
+    ben_table <- ben_table |>
+      dplyr::select(dplyr::all_of(keys)) |>
+      dplyr::distinct()
+  }
+
+  # n de `BEN_IDT_ANO` unique
+  summarise_ben_table <- function(ref_table) {
+    ref_table <- ref_table |>
+      dplyr::select(dplyr::all_of(c(keys, "BEN_IDT_ANO")))
+    if (!is.null(ben_table_name)) {
+      ref_table <- ref_table |>
+        dplyr::semi_join(ben_table, by = keys)
+    }
+    ref_table |>
+      dplyr::group_by(dplyr::across(dplyr::all_of(keys))) |>
+      dplyr::summarise(
+        NB_IDT = dplyr::n_distinct(BEN_IDT_ANO),
+        IDT = min(BEN_IDT_ANO, na.rm = TRUE),
+        .groups = "drop"
+      )
+  }
+
+  ben <- summarise_ben_table(tbl_oracle(conn, "IR_BEN_R")) |>
+    dplyr::rename(NB_IDT_R = NB_IDT, IDT_R = IDT)
+  if (!check_arc_table) {
+    return(
+      ben |>
+        dplyr::filter(NB_IDT_R == 1L) |>
+        dplyr::select(dplyr::all_of(keys), BEN_IDT_ANO = IDT_R)
+    )
+  }
+
+  # les tables archives sont consultés uniquement si non retrouvé dans IR_BEN_R
+  ben_arc <- summarise_ben_table(tbl_oracle(conn, "IR_BEN_R_ARC")) |>
+    dplyr::rename(NB_IDT_ARC = NB_IDT, IDT_ARC = IDT)
+
+  ben |>
+    dplyr::full_join(ben_arc, by = keys) |>
+    dplyr::mutate(
+      BEN_IDT_ANO = dplyr::case_when(
+        NB_IDT_R == 1L ~ IDT_R,
+        is.na(NB_IDT_R) & NB_IDT_ARC == 1L ~ IDT_ARC
+      )
+    ) |>
+    dplyr::filter(!is.na(BEN_IDT_ANO)) |>
+    dplyr::select(dplyr::all_of(keys), BEN_IDT_ANO)
 }
