@@ -136,7 +136,6 @@ insert_into_table_from_query <- function(
   )
 }
 
-
 #' Vérifie la validité du nom de la table de sortie Oracle.
 #'
 #' @description
