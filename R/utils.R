@@ -497,3 +497,172 @@ filter_pmsi_quality <- function(table, source, table_suffix, year) {
   }
   table
 }
+
+#' Concatène les tables annuelles archivées du DCIR
+#'
+#' @description
+#' Les années antérieures à `first_non_archived_year` sont dans des tables
+#' avec format `{table_name}_{année}`
+#'
+#' @param conn DBI connection. Une connexion à la base de données Oracle.
+#'
+#' @param table_name character Nom de la table DCIR
+#'
+#' @param start_year integer première année à extraire
+#'
+#' @param end_year integer dernière année à extraire.
+#'
+#' @param first_non_archived_year integer première année non archivée.
+#'
+#' @param columns character vector colonnes à conserver (si présentes)
+#'
+#' @return lazy table La table concaténée.
+#' @export
+#' @family utils
+tbl_dcir_with_archives <- function(
+  conn,
+  table_name,
+  start_year,
+  end_year,
+  first_non_archived_year,
+  columns
+) {
+  current_table <- tbl_oracle(conn, table_name) |>
+    dplyr::select(dplyr::any_of(columns))
+  if (start_year >= first_non_archived_year) {
+    return(current_table)
+  }
+
+  archived_years <- start_year:min(end_year, first_non_archived_year - 1)
+
+  purrr::map(archived_years, function(year) {
+    tbl_oracle(conn, glue::glue("{table_name}_{year}")) |>
+      dplyr::select(dplyr::any_of(columns))
+  }) |>
+    purrr::reduce(dplyr::union_all) |>
+    dplyr::union_all(current_table)
+}
+
+#' Ouvre une table Oracle et vérifie son existence
+#'
+#' @description
+#' Idem `tbl_oracle()`, mais retourne `NULL` au lieu d'une erreur si la table
+#' n'existe pas (ORA-00942 / ORA-04043 sous Oracle, "does not exist" ou "no
+#' such table" sur les autres bases). Les autres erreurs (droits, connexion,
+#' ...) sont renvoyées telles quelles.
+#'
+#' @param conn DBI connection. Une connexion à la base de données Oracle
+#'
+#' @param table_name character nom de la table
+#'
+#' @return lazy table (existe) ou `NULL` (absente).
+#'
+#' @export
+#' @family utils
+tbl_oracle_if_exists <- function(conn, table_name) {
+  tryCatch(
+    tbl_oracle(conn, table_name),
+    error = function(e) {
+      # dbplyr enveloppe l'erreur de la base : on lit aussi les erreurs
+      # parentes, sans modifier `e` pour pouvoir la renvoyer telle quelle
+      messages <- character(0)
+      error_chain <- e
+      while (!is.null(error_chain)) {
+        messages <- c(messages, conditionMessage(error_chain))
+        error_chain <- error_chain$parent
+      }
+      if (
+        any(
+          grepl("ORA-00942|ORA-04043|does not exist|no such table", messages)
+        )
+      ) {
+        return(NULL)
+      }
+      stop(e)
+    }
+  )
+}
+
+# nolint start
+#' Création des codes INSEE à partir des codes géographiques
+#'
+#' @description
+#' Cette fonction permet d'harmoniser les codes "géographiques" entre
+#' DCIR et PMSI et de former les codes INSEE
+#' (cf. https://documentation-snds.health-data-hub.fr/snds/fiches/localisation_geographique_beneficiaires.html)
+#' Données PMSI :
+#'  - `BDI_DEP` variable département
+#' // DOM codés 9A (971), 9B (972), 9C (973), 9D (974) et 9F (976)
+#' // Corse codé en 2A et 2B
+#'  - `BDI_COD` variable commune
+#'
+#' Données DCIR :
+#'  - `BEN_RES_DPT` variable département
+#' // DOM si régime générale = 097
+#' // DOM autres régimes 971 à 976
+#' // Corse codé en "20" + 1 chiffre commune
+#'  - `BEN_RES_COM` variable commune
+#'
+#' Les codes INSEE ont 5 caractères et sont formés des 2 derniers chiffres variable département et
+#' les 3 chiffres de la variable commune (règles spéciales DOM et Corse)
+#'
+#' @param table lazy table contenant:
+#' `BDI_DEP` si PMSI
+#' `BEN_RES_DPT` ET `BEN_RES_COM` si DCIR
+#'
+#' @param source character soit "PMSI" soit "DCIR" selon le type de données de la table
+#'
+#' @return lazy table avec `DEP_INSEE` et/ou `COM_INSEE` (DCIR uniquement)
+#'
+#' @export
+#' @family utils
+# nolint end
+residence_insee <- function(
+  table,
+  source
+) {
+  stopifnot(
+    source %in% c("PMSI", "DCIR")
+  )
+
+  if (source == "PMSI") {
+    table <- table |>
+      dplyr::mutate(
+        DEP_INSEE = dplyr::case_when(
+          BDI_DEP == "9A" ~ "971",
+          BDI_DEP == "9B" ~ "972",
+          BDI_DEP == "9C" ~ "973",
+          BDI_DEP == "9D" ~ "974",
+          BDI_DEP == "9F" ~ "976",
+          TRUE ~ BDI_DEP
+        ),
+        .before = BDI_DEP
+      ) |>
+      dplyr::select(-BDI_DEP)
+
+    table
+  } else {
+    missing_codes <- c("000", "099", "999")
+    table |>
+      dplyr::mutate(
+        COM_INSEE = dplyr::case_when(
+          is.na(BEN_RES_DPT) | BEN_RES_DPT %in% missing_codes ~ NA_character_,
+          is.na(BEN_RES_COM) | BEN_RES_COM %in% missing_codes ~ NA_character_,
+          BEN_RES_DPT == "209" ~ paste0("20", BEN_RES_COM),
+          substr(BEN_RES_DPT, 1L, 2L) == "97" ~
+            paste0(BEN_RES_DPT, substr(BEN_RES_COM, 2L, 3L)),
+          TRUE ~ paste0(substr(BEN_RES_DPT, 2L, 3L), BEN_RES_COM)
+        ),
+        DEP_INSEE = dplyr::case_when(
+          substr(COM_INSEE, 1L, 2L) == "97" ~ substr(COM_INSEE, 1L, 3L),
+          !is.na(COM_INSEE) ~ substr(COM_INSEE, 1L, 2L),
+          is.na(BEN_RES_DPT) | BEN_RES_DPT %in% c(missing_codes, "097") ~
+            NA_character_,
+          BEN_RES_DPT == "209" ~ "20",
+          substr(BEN_RES_DPT, 1L, 2L) == "97" ~ BEN_RES_DPT,
+          TRUE ~ substr(BEN_RES_DPT, 2L, 3L)
+        ),
+        .before = BEN_RES_DPT
+      )
+  }
+}

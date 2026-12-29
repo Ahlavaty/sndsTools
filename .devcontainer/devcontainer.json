@@ -15,7 +15,8 @@
             "extensions": [
                 "REditorSupport.r",
                 "Posit.air-vscode",
-                "rooveterinaryinc.roo-cline" // AI agentic editor
+                "rooveterinaryinc.roo-cline", // AI agentic editor
+                "fabiospampinato.vscode-highlight"
             ],
             "settings": {
                 "r.plot.view": "httpgd",
