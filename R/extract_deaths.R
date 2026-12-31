@@ -60,7 +60,7 @@ select_death_codes <- function(tbl, code_col, status) {
 #' Deux filtres optionnels et combinables restreignent l'extraction :
 #'   - `diagnosis_codes_filter` : ne conserve que les décès dont la cause
 #'     initiale **ou** l'un des autres codes correspond aux codes fournis ;
-#'   - `patient_ids_filter` : restreint à une liste d'identifiants patients.
+#'   - `patients_ids_filter` : restreint à une liste d'identifiants patients.
 #'     Tout identifiant fourni sans décès correspondant dans la période est tout
 #'     de même restitué sur une ligne `STATUS == "Alive"`.
 #'
@@ -74,7 +74,7 @@ select_death_codes <- function(tbl, code_col, status) {
 #' `"Other"`. La correspondance des codes (`diagnosis_codes_filter`) se fait par
 #' préfixe (`LIKE 'code%'`).
 #'
-#' Lorsque `patient_ids_filter` est fourni, `"Alive"` signifie « aucun décès
+#' Lorsque `patients_ids_filter` est fourni, `"Alive"` signifie « aucun décès
 #' correspondant dans la période » : selon les filtres, le patient peut être
 #' vivant, décédé hors période, ou décédé d'une cause non retenue par
 #' `diagnosis_codes_filter`.
@@ -84,7 +84,7 @@ select_death_codes <- function(tbl, code_col, status) {
 #' @param diagnosis_codes_filter character vector (Optionnel). Codes CIM-10 à
 #'   rechercher parmi les causes de décès. Si `NULL`, tous les décès de la
 #'   période sont extraits. Défaut à `NULL`.
-#' @param patient_ids_filter character vector (Optionnel). Identifiants patients
+#' @param patients_ids_filter character vector (Optionnel). Identifiants patients
 #'   (`BEN_IDT_ANO`) à extraire ; les doublons sont ignorés. Si `NULL`, aucune
 #'   restriction sur les patients. Défaut à `NULL`.
 #' @param sup_columns character vector (Optionnel). Colonnes supplémentaires à
@@ -93,7 +93,7 @@ select_death_codes <- function(tbl, code_col, status) {
 #' @return Retourne une lazy table dbplyr (`tbl_lazy`). Une ligne par code
 #' CIM-10 et par
 #'   patient décédé (plus une ligne par patient `"Alive"` si
-#'   `patient_ids_filter` est fourni), avec les colonnes :
+#'   `patients_ids_filter` est fourni), avec les colonnes :
 #'   - `BEN_IDT_ANO` : identifiant patient pseudonymisé.
 #'   - `EXE_SOI_DTD` : date du décès (`NA` pour un patient `"Alive"`).
 #'   - `CIM_COD` : un code CIM-10 associé au décès (`NA` si `"Alive"`).
@@ -114,7 +114,7 @@ select_death_codes <- function(tbl, code_col, status) {
 #'   conn,
 #'   start_date = as.Date("2010-01-01"),
 #'   end_date = as.Date("2020-12-31"),
-#'   patient_ids_filter = c("ABC123", "DEF456")
+#'   patients_ids_filter = c("ABC123", "DEF456")
 #' )
 #'
 #' # Sur le SNDS (Oracle) : cohorte issue d'IR_BEN_R, écrite dans Oracle.
@@ -125,7 +125,7 @@ select_death_codes <- function(tbl, code_col, status) {
 #'   conn,
 #'   start_date = as.Date("2010-01-01"),
 #'   end_date = as.Date("2020-12-31"),
-#'   patient_ids_filter = pat_list
+#'   patients_ids_filter = pat_list
 #' )
 #' }
 #' @export
@@ -135,7 +135,7 @@ extract_deaths <- function(
   start_date,
   end_date,
   diagnosis_codes_filter = NULL,
-  patient_ids_filter = NULL,
+  patients_ids_filter = NULL,
   sup_columns = NULL
 ) {
   stopifnot(
@@ -144,8 +144,8 @@ extract_deaths <- function(
     inherits(end_date, "Date"),
     start_date <= end_date,
     is.null(diagnosis_codes_filter) || is.character(diagnosis_codes_filter),
-    is.null(patient_ids_filter) ||
-      (is.character(patient_ids_filter) && length(patient_ids_filter) > 0)
+    is.null(patients_ids_filter) ||
+      (is.character(patients_ids_filter) && length(patients_ids_filter) > 0)
   )
 
   formatted_start_date <- format(start_date, "%Y-%m-%d")
@@ -162,7 +162,7 @@ extract_deaths <- function(
 
   ids_db <- NULL
   patients_ids_table_name <- NULL
-  if (!is.null(patient_ids_filter)) {
+  if (!is.null(patients_ids_filter)) {
     # La liste d'identifiants passe par une table temporaire de session
     # (`temporary = TRUE`) afin de réaliser la jointure côté base. Elle n'est
     # pas supprimée au retour : la requête paresseuse y fait encore référence ;
@@ -172,7 +172,7 @@ extract_deaths <- function(
     DBI::dbWriteTable(
       conn,
       patients_ids_table_name,
-      dplyr::tibble(BEN_IDT_ANO = unique(patient_ids_filter)),
+      dplyr::tibble(BEN_IDT_ANO = unique(patients_ids_filter)),
       temporary = TRUE
     )
     ids_db <- dplyr::tbl(conn, patients_ids_table_name)
@@ -220,7 +220,7 @@ extract_deaths <- function(
 
   deceased <- dplyr::union_all(initial_codes, other_codes)
 
-  if (is.null(patient_ids_filter)) {
+  if (is.null(patients_ids_filter)) {
     result <- deceased
   } else {
     # left_join sur la liste d'identifiants : ceux sans décès correspondant
