@@ -223,9 +223,12 @@ open_pmsi_tables <- function(
         tables <- open_tables(monthly_prefix)
         break
       } else {
-        print(glue::glue("la table {monthly_prefix} n'est pas retrouvée"))
+        last_table <- glue::glue(
+          "la table {monthly_prefix} n'est pas retrouvée, arrêt table m-1"
+        )
       }
     }
+    print(last_table)
   }
 
   tables_status <- data.frame(
@@ -292,6 +295,10 @@ open_pmsi_tables <- function(
 #'  T_MCOaaFMSTC => (`ETA_NUM`, `SEQ_NUM`) => T_MCOaaFASTC
 #'  T_SSRaaFMSTC => (`ETA_NUM`, `SEQ_NUM`) => T_SSRaaFASTC
 #'
+#' A prendre en compte:
+#'  - Les actes de la tables FM et A peuvent être en doublon malgré filter_duplicate (dat_acte différent)
+#'  - Les dates de certaines tables (notamment avant 2009 ne sont pas précises)
+#'  -
 #' @details
 #' Les actes sont filtrés par préfixe sur CCAM (Classification CCAM de la CNAM)
 #'
@@ -306,8 +313,8 @@ open_pmsi_tables <- function(
 #' GAQD est renseigné, tous les codes commençant par GAQD sont extraits.
 #' Défaut à `NULL`
 #'
-#' @param ccam_source source à extraire. Défaut c('MCO'). Valeur accepté:
-#' 'MCO', 'HAD', SSR' et 'RIP'
+#' @param ccam_source character vector. Source à extraire pour les actes dans le PMSI.
+#' Valeur accepté: "MCO", "HAD", "SSR" et "RIP", Défaut c("MCO").
 #'
 #' @param filter_duplicate booléen pour supprimer les lignes dupliquées
 #' (sur date et identité patient). Défaut à `TRUE`
@@ -626,6 +633,22 @@ extract_ccam_acte_pmsi <- function(
 #' Concerne les tables
 #' T_MCOaaFM, T_MCOaaA et T_MCOaaFMSTC
 #'
+#' Avant 2009 il n'y a pas les variables EXE_SOI_DTD et EXE_SOI_DTF dans les tables C du PMSI MCO
+#' Pour la date de sortie il n'y a que la variable SOR_ANN/SOR_MOI
+#' Pour permettre une extraction avant 2009 des choix ont été fait et peuvent rendre les dates imprécises:
+#'  - EXE_SOI_DTD approximé par le premier jour du mois de sortie
+#'  - EXE_SOI_DTF approximé par le dernier jour du mois de sortie
+#'
+#' Les données de date avant 2009 doivent être utilisé avec prudence (utile pour vérifier des antécédents
+#' ou exclure des patients prévalents) pas pour inférer une date index
+#'
+#' Certaines tables ne sont pas utilisées certaines années pour cause de variable absente:
+#' -- DELAI ACTE :
+#'  - T_MCOaaFM et FMSTC avant 2013
+#'  - T_MCOaaCSTC en 2008
+#' -- AGE :
+#'  - FASTC avant 2013
+#'
 #' @param conn DBI connection. Une connexion à la base de données Oracle.
 #'
 #' @param year integer représentant l'année de la table PMSI
@@ -645,7 +668,6 @@ extract_ccam_acte_pmsi <- function(
 #'
 #' @param sup_columns character vector (Optionnel). Colonnes supplémentaires à
 #'   inclure dans le résultat. Défaut à `NULL`.
-#'   ### NON IMPLEMENTE ENCORE ###
 #'
 #' @param use_monthly_tables default `FALSE`, utilisation des tables mensuelles
 #' PMSI si table annuelle non disponible sur la période de travail
@@ -698,10 +720,24 @@ extract_ccam_mco_year <- function(
         AGE_ANN
       ) |>
       dplyr::distinct()
-
+    if (year < 2009) {
+      mco_stays_c <-
+        t_mco$C |>
+        filter_pmsi_quality("MCO", "C", year) |>
+        dplyr::mutate(
+          EXE_SOI_DTD = TO_DATE(
+            paste0(SOR_ANN, "-", SOR_MOI, "-01"),
+            "YYYY-MM-DD"
+          ),
+          EXE_SOI_DTF = LAST_DAY(EXE_SOI_DTD)
+        )
+    } else {
+      mco_stays_c <-
+        t_mco$C |>
+        filter_pmsi_quality("MCO", "C", year)
+    }
     mco_stays <-
-      t_mco$C |>
-      filter_pmsi_quality("MCO", "C", year) |>
+      mco_stays_c |>
       dplyr::filter(dbplyr::sql(exe_soi_dtd_condition)) |>
       dplyr::select(
         ETA_NUM,
@@ -741,7 +777,9 @@ extract_ccam_mco_year <- function(
 
   # FM (fichier facturation pmsi actes CCAM)
 
-  if (!is.null(t_mco$FM) && !is.null(t_mco$B) && !is.null(t_mco$C)) {
+  if (
+    !is.null(t_mco$FM) && !is.null(t_mco$B) && !is.null(t_mco$C) && year >= 2013
+  ) {
     actes$mco_fm <-
       t_mco$FM |>
       filter_table_ccam(code_actes, "CCAM_COD") |>
@@ -764,7 +802,7 @@ extract_ccam_mco_year <- function(
   }
 
   # CSTC (consulations externes dates), FMSTC (tables actes des consultations externes) et FASTC (tables données patients) # nolint
-  if (!is.null(t_mco$CSTC) && !is.null(t_mco$FMSTC)) {
+  if (!is.null(t_mco$CSTC) && !is.null(t_mco$FMSTC) && year >= 2013) {
     mco_ace <-
       t_mco$CSTC |>
       filter_pmsi_quality("MCO", "CSTC", year) |>
@@ -779,10 +817,7 @@ extract_ccam_mco_year <- function(
             dplyr::select(
               ETA_NUM,
               SEQ_NUM,
-              AGE_ANN,
-              COD_SEX,
-              BDI_DEP,
-              BDI_COD
+              dplyr::any_of(c("AGE_ANN", "COD_SEX", "BDI_DEP", "BDI_COD"))
             ) |> # nolint
             dplyr::distinct(),
           by = c("ETA_NUM", "SEQ_NUM")
@@ -818,8 +853,27 @@ extract_ccam_mco_year <- function(
 # nolint start
 #' Extraction des actes CCAM du PMSI // SSR
 #'
+#' Avant 2009 il n'y a pas les variables EXE_SOI_DTD et EXE_SOI_DTF dans les tables C du PMSI SSR
+#' Pour la date de sortie il n'y a que la variable SOR_ANN/SOR_MOI
+#' Pour permettre une extraction avant 2009 des choix ont été fait et peuvent rendre les dates imprécises:
+#'  - EXE_SOI_DTD approximé par le premier jour du mois de sortie
+#'  - EXE_SOI_DTF approximé par le dernier jour du mois de sortie
+#'
+#' Les données de date avant 2009 doivent être utilisé avec prudence (utile pour vérifier des antécédents
+#' ou exclure des patients prévalents) pas pour inférer une date index
+#'
+#' Certaines tables ne sont pas utilisées certaines années pour cause de variable absente:
+#' -- DELAI ACTE :
+#'  - T_SSRaaB et CCAM avant 2010
+#'  - T_SSRaaFM avant 2012
+#' -- AGE :
+#'  - FASTC avant 2013
+#'
+#' T_RIPaaCCAM n'existe qu'à partir de 2009
+#'
 #' @description
 #' Concerne les tables T_SSRaaCCAM, T_SSRaaFM et T_SSRaaFMSTC
+#' T_SSRaaA uniquement avant 2009
 #'
 #' @param conn DBI connection. Une connexion à la base de données Oracle.
 #'
@@ -873,9 +927,63 @@ extract_ccam_ssr_year <- function(
   )
   t_ssr <- opened$tables
   actes <- list()
-
+  # A table acte avant 2009
+  if (
+    year < 2009 &&
+      !is.null(t_ssr$A) &&
+      !is.null(t_ssr$B) &&
+      !is.null(t_ssr$C)
+  ) {
+    ssr_stays_2008 <-
+      t_ssr$C |>
+      filter_pmsi_quality("SSR", "C", year) |>
+      dplyr::select(ETA_NUM, RHA_NUM, NIR_ANO_17) |>
+      filter_pmsi_patients(patients_ids_table) |>
+      dplyr::distinct()
+    ssr_rhs_2008 <-
+      t_ssr$B |>
+      filter_pmsi_quality("SSR", "B", year) |>
+      dplyr::select(
+        ETA_NUM,
+        RHA_NUM,
+        RHS_NUM,
+        MOI_ANN,
+        AGE_ANN,
+        COD_SEX,
+        BDI_DEP,
+        BDI_COD
+      ) |>
+      dplyr::distinct() |>
+      dplyr::mutate(
+        EXE_SOI_DTD = TO_DATE(paste0("01", MOI_ANN), "DDMMYYYY"),
+        EXE_SOI_DTF = LAST_DAY(EXE_SOI_DTD)
+      ) |>
+      dplyr::select(-MOI_ANN)
+    actes$ssr_a <-
+      t_ssr$A |>
+      filter_table_ccam(code_actes, "CDC_ACT") |>
+      dplyr::select(dplyr::any_of(c(
+        "ETA_NUM",
+        "RHA_NUM",
+        "RHS_NUM",
+        "CDC_ACT",
+        sup_columns
+      ))) |>
+      dplyr::inner_join(
+        ssr_rhs_2008,
+        by = c("ETA_NUM", "RHA_NUM", "RHS_NUM")
+      ) |>
+      dplyr::inner_join(ssr_stays_2008, by = c("ETA_NUM", "RHA_NUM")) |>
+      dplyr::mutate(
+        SOURCE_ACTE = "SSR",
+        TABLE_ACTE = "T_SSRaaA",
+        PRIORITE_ACTE = 1L,
+        CCAM_COD = substr(CDC_ACT, 1L, 7L),
+        DAT_ACTE = EXE_SOI_DTD
+      )
+  }
   # table C (Date des séjours)
-  if (!is.null(t_ssr$C)) {
+  if (year >= 2009 && !is.null(t_ssr$C)) {
     ssr_stays <-
       t_ssr$C |>
       filter_pmsi_quality("SSR", "C", year) |>
@@ -885,7 +993,7 @@ extract_ccam_ssr_year <- function(
       dplyr::distinct()
 
     # table B (Séjour)
-    if (!is.null(t_ssr$B)) {
+    if (year >= 2010 && !is.null(t_ssr$B)) {
       ssr_rhs <-
         t_ssr$B |>
         filter_pmsi_quality("SSR", "B", year) |>
@@ -910,8 +1018,8 @@ extract_ccam_ssr_year <- function(
         dplyr::select(ETA_NUM, RHA_NUM, AGE_ANN, COD_SEX, BDI_DEP, BDI_COD)
     }
     # table CCAM ( actes CCAM)
-    if (!is.null(t_ssr$CCAM)) {
-      actes$ssr_ccam <-
+    if (year >= 2010 && !is.null(t_ssr$CCAM) && !is.null(t_ssr$B)) {
+      ssr_ccam <-
         t_ssr$CCAM |>
         filter_table_ccam(code_actes, "CCAM_ACT") |>
         dplyr::select(dplyr::any_of(c(
@@ -921,6 +1029,7 @@ extract_ccam_ssr_year <- function(
           "CCAM_ACT",
           "CCAM_COD_ACT",
           "CCAM_DEL_ENT_UM",
+          "DEL_DAT_ENT",
           sup_columns
         ))) |>
         dplyr::inner_join(ssr_rhs, by = c("ETA_NUM", "RHA_NUM", "RHS_NUM")) |>
@@ -930,16 +1039,27 @@ extract_ccam_ssr_year <- function(
           TABLE_ACTE = "T_SSRaaCCAM",
           PRIORITE_ACTE = 1L,
           CCAM_COD = substr(CCAM_ACT, 1L, 7L),
-          ACV_ACT = CCAM_COD_ACT,
-          DAT_ACTE = EXE_SOI_DTD +
-            as.integer(RHS_ANT_SEJ_ENT) -
-            as.integer(SEJ_ANT) +
-            as.integer(CCAM_DEL_ENT_UM)
+          ACV_ACT = CCAM_COD_ACT
         )
+      if (year >= 2020) {
+        ssr_ccam <- ssr_ccam |>
+          dplyr::mutate(DAT_ACTE = EXE_SOI_DTD + as.integer(DEL_DAT_ENT))
+      } else {
+        # jusqu'en 2019 : CCAM_DEL_ENT_UM compte depuis l'entrée dans l'UM,
+        # ramené à l'entrée du séjour avec RHS_ANT_SEJ_ENT et SEJ_ANT
+        ssr_ccam <- ssr_ccam |>
+          dplyr::mutate(
+            DAT_ACTE = EXE_SOI_DTD +
+              as.integer(RHS_ANT_SEJ_ENT) -
+              as.integer(SEJ_ANT) +
+              as.integer(CCAM_DEL_ENT_UM)
+          )
+      }
+      actes$ssr_ccam <- ssr_ccam
     }
 
     # FM  (fichier facturation pmsi actes CCAM)
-    if (!is.null(t_ssr$FM)) {
+    if (year >= 2012 && !is.null(t_ssr$FM)) {
       ssr_fm_stays <- ssr_stays
       if (!is.null(t_ssr$B)) {
         ssr_fm_stays <- ssr_fm_stays |>
@@ -968,7 +1088,7 @@ extract_ccam_ssr_year <- function(
     }
   }
   # CSTC (consulations externes dates), FMSTC (tables actes des consultations externes) et FASTC (tables données patients) # nolint
-  if (!is.null(t_ssr$CSTC) && !is.null(t_ssr$FMSTC)) {
+  if (year >= 2013 && !is.null(t_ssr$CSTC) && !is.null(t_ssr$FMSTC)) {
     ssr_ace <-
       t_ssr$CSTC |>
       filter_pmsi_quality("SSR", "CSTC", year) |>
@@ -984,11 +1104,8 @@ extract_ccam_ssr_year <- function(
             dplyr::select(
               ETA_NUM,
               SEQ_NUM,
-              AGE_ANN,
-              COD_SEX,
-              BDI_DEP,
-              BDI_COD
-            ) |> # nolint
+              dplyr::any_of(c("AGE_ANN", "COD_SEX", "BDI_DEP", "BDI_COD"))
+            ) |>
             dplyr::distinct(),
           by = c("ETA_NUM", "SEQ_NUM")
         )
@@ -1025,6 +1142,14 @@ extract_ccam_ssr_year <- function(
 # nolint start
 #' Extraction des actes CCAM du PMSI // RIM-P (psychiatrie)
 #'
+#' Utilisable qu'à partir de 2013
+#'
+#' Certaines tables ne sont pas utilisées certaines années pour cause de variable absente:
+#' -- DELAI ACTE :
+#'  - T_RIPaaFM avant 2013
+#'
+#' T_RIPaaCCAM n'existe qu'à partir de 2017
+#'
 #' @description
 #' Concerne les tables T_RIPaaCCAM et T_RIPaaFM
 #'
@@ -1047,7 +1172,6 @@ extract_ccam_ssr_year <- function(
 #'
 #' @param sup_columns character vector (Optionnel). Colonnes supplémentaires à
 #'   inclure dans le résultat. Défaut à `NULL`.
-#'   ### NON IMPLEMENTE ENCORE ###
 #'
 #' @param use_monthly_tables default `FALSE`, utilisation des tables mensuelles
 #' PMSI si table annuelle non disponible sur la période de travail
@@ -1083,7 +1207,7 @@ extract_ccam_rip_year <- function(
   actes <- list()
 
   # C (Date des séjours)
-  if (!is.null(t_rip$C)) {
+  if (year >= 2009 && !is.null(t_rip$C)) {
     rip_stays <-
       t_rip$C |>
       filter_pmsi_quality("RIP", "C", year) |>
@@ -1100,7 +1224,13 @@ extract_ccam_rip_year <- function(
 
     # RSA (résumé séjour, récupération données démo patients)
     if (!is.null(t_rip$RSA)) {
-      rip_stays_rsa <- t_rip$RSA |>
+      rip_rsa <- t_rip$RSA |>
+        filter_pmsi_quality("RIP", "RSA", year)
+      if (year >= 2010) {
+        rip_rsa <- rip_rsa |>
+          dplyr::rename(DEL_DAT = ENT_DEL_DAT)
+      }
+      rip_stays_rsa <- rip_rsa |>
         dplyr::select(
           ETA_NUM_EPMSI,
           RIP_NUM,
@@ -1116,7 +1246,7 @@ extract_ccam_rip_year <- function(
         dplyr::ungroup() |>
         dplyr::select(-DEL_DAT)
       rip_stays <- rip_stays |>
-        dplyr::left_join(rip_stays_rsa, by = c("ETA_NUM_EPMSI", "RIP_NUM"))
+        dplyr::inner_join(rip_stays_rsa, by = c("ETA_NUM_EPMSI", "RIP_NUM"))
     }
 
     # CCAM (tables actes CCAM)
@@ -1144,7 +1274,7 @@ extract_ccam_rip_year <- function(
     }
 
     # FM (fichier facturation pmsi actes CCAM)
-    if (!is.null(t_rip$FM)) {
+    if (year >= 2013 && !is.null(t_rip$FM)) {
       actes$rip_fm <-
         t_rip$FM |>
         filter_table_ccam(code_actes, "CCAM_COD") |>
@@ -1179,6 +1309,14 @@ extract_ccam_rip_year <- function(
 # nolint start
 #' Extraction des actes CCAM du PMSI // HAD
 #'
+#' Utilisable qu'à partir de 2010
+#'
+#' Certaines tables ne sont pas utilisées certaines années pour cause de variable absente:
+#' -- DELAI ACTE :
+#'  - T_HADaaFM avant 2013
+#'
+#' T_HADaaA n'existe qu'à partir de 2010
+#'
 #' @description
 #' Concerne les tables T_HADaaA et T_HADaaFM
 #'
@@ -1201,7 +1339,6 @@ extract_ccam_rip_year <- function(
 #'
 #' @param sup_columns character vector (Optionnel). Colonnes supplémentaires à
 #'   inclure dans le résultat. Défaut à `NULL`.
-#'   ### NON IMPLEMENTE ENCORE ###
 #'
 #' @param use_monthly_tables default `FALSE`, utilisation des tables mensuelles
 #' PMSI si table annuelle non disponible sur la période de travail
@@ -1230,13 +1367,13 @@ extract_ccam_had_year <- function(
     conn,
     "HAD",
     year,
-    c("B", "C", "A", "FM"),
+    c("B", "C", "A", "FM", "GRP"),
     use_monthly_tables
   )
   t_had <- opened$tables
   actes <- list()
   # C (Date des séjours)
-  if (!is.null(t_had$C)) {
+  if (year >= 2009 && !is.null(t_had$C)) {
     had_stays <-
       t_had$C |>
       filter_pmsi_quality("HAD", "C", year) |>
@@ -1252,7 +1389,7 @@ extract_ccam_had_year <- function(
       dplyr::distinct()
 
     # table B (séjour)
-    if (!is.null(t_had$B)) {
+    if (year >= 2010 && !is.null(t_had$B)) {
       had_sub_sequences <-
         t_had$B |>
         dplyr::select(
@@ -1262,14 +1399,26 @@ extract_ccam_had_year <- function(
           SSEQ_NUM,
           SEQ_SEJ_NBJ,
           SSEQ_SEQ_NBJ,
-          DGN_PAL,
-          AGE_ANN,
-          COD_SEX,
-          BDI_DEP,
-          BDI_COD
+          dplyr::any_of(c(
+            DGN_PAL,
+            AGE_ANN,
+            COD_SEX,
+            BDI_DEP,
+            BDI_COD
+          ))
         ) |>
         dplyr::distinct()
-
+      # GRP (table GHT et des GHPC (groupage paprica))
+      if (!is.null(t_had$GRP)) {
+        had_sub_sequences <- had_sub_sequences |>
+          dplyr::anti_join(
+            t_had$GRP |>
+              dplyr::filter(GHT_NUM == "99") |>
+              dplyr::select(ETA_NUM_EPMSI, RHAD_NUM, SEQ_NUM, SSEQ_NUM) |>
+              dplyr::distinct(),
+            by = c("ETA_NUM_EPMSI", "RHAD_NUM", "SEQ_NUM", "SSEQ_NUM")
+          )
+      }
       had_stays_b <- had_sub_sequences |>
         dplyr::group_by(ETA_NUM_EPMSI, RHAD_NUM) |>
         dbplyr::window_order(SEQ_SEJ_NBJ, SSEQ_SEQ_NBJ) |>
@@ -1278,15 +1427,17 @@ extract_ccam_had_year <- function(
         dplyr::select(
           ETA_NUM_EPMSI,
           RHAD_NUM,
-          DGN_PAL,
-          AGE_ANN,
-          COD_SEX,
-          BDI_DEP,
-          BDI_COD
+          dplyr::any_of(c(
+            DGN_PAL,
+            AGE_ANN,
+            COD_SEX,
+            BDI_DEP,
+            BDI_COD
+          ))
         )
       # A (tables actes)
       if (!is.null(t_had$A)) {
-        actes$had_a <-
+        had_a <-
           t_had$A |>
           filter_table_ccam(code_actes, "CCAM_COD") |>
           dplyr::select(dplyr::any_of(c(
@@ -1312,17 +1463,26 @@ extract_ccam_had_year <- function(
             TABLE_ACTE = "T_HADaaA",
             PRIORITE_ACTE = 1L,
             CCAM_COD = substr(CCAM_COD, 1L, 7L),
-            ACV_ACT = ACT_COD,
-            DAT_ACTE = EXE_SOI_DTD +
-              as.integer(SEQ_SEJ_NBJ) +
-              as.integer(SSEQ_SEQ_NBJ) +
-              as.integer(DEL_DEB_SSEQ)
+            ACV_ACT = ACT_COD
           )
+        if (year >= 2020) {
+          had_a <- had_a |>
+            dplyr::mutate(DAT_ACTE = EXE_SOI_DTD + as.integer(DEL_DAT_ENT))
+        } else {
+          had_a <- had_a |>
+            dplyr::mutate(
+              DAT_ACTE = EXE_SOI_DTD +
+                as.integer(SEQ_SEJ_NBJ) +
+                as.integer(SSEQ_SEQ_NBJ) +
+                as.integer(DEL_DEB_SSEQ)
+            )
+        }
+        actes$had_a <- had_a
       }
     }
 
     # FM (fichier facturation pmsi actes CCAM)
-    if (!is.null(t_had$FM)) {
+    if (year >= 2013 && !is.null(t_had$FM)) {
       had_fm_stays <- had_stays
       if (!is.null(t_had$B)) {
         had_fm_stays <- had_fm_stays |>
@@ -1351,8 +1511,11 @@ extract_ccam_had_year <- function(
         )
     }
   }
-
-  list(actes = unname(actes), status = opened$status)
+  # ignore l'absence de GRP
+  list(
+    actes = unname(actes),
+    status = opened$status[!grepl("GRP$", opened$status$table_name), ]
+  )
 }
 
 # nolint start
@@ -1713,7 +1876,6 @@ extract_ccam_acte_dcir <- function(
   }
 
   query <- query |>
-    dplyr::inner_join(er_cam_f_filtered, by = COLS_DCIR_JOIN_KEY) |>
     dplyr::left_join(er_ete_f_finess, by = COLS_DCIR_JOIN_KEY) |>
     dplyr::mutate(
       SOURCE_ACTE = "DCIR",
@@ -1728,7 +1890,7 @@ extract_ccam_acte_dcir <- function(
       COD_SEX = dplyr::case_when(
         BEN_SEX_COD == 1 ~ "1",
         BEN_SEX_COD == 2 ~ "2",
-        TRUE ~ NA_character
+        TRUE ~ NA_character_
       )
     ) |>
     residence_insee("DCIR")

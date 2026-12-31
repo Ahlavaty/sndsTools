@@ -152,21 +152,21 @@ build_da_conditions <- function(cim10_codes = NULL) {
 #' - `ASS_DGN` : Diagnostic associé
 #'
 #' @examples \dontrun{
- #' conn <- connect_oracle()
- #' # Extrait uniquement les séjours en 2019 dont le diagnostic principal commence par A ou B
- #' extract_stays_mcob(
- #'  conn = conn,
- #'  start_date = as.Date("2019-01-01"),
- #'  end_date = as.Date("2019-12-31"),
- #'  dp_cim10_codes_filter = c("A", "B")
- #' )
- #' # Extrait tous les séjours en 2019
- #' extract_stays_mcob(
- #'  conn = conn,
- #'  start_date = as.Date("2019-01-01"),
- #'  end_date = as.Date("2019-12-31")
- #' )
- #' }
+#' conn <- connect_oracle()
+#' # Extrait uniquement les séjours en 2019 dont le diagnostic principal commence par A ou B
+#' extract_stays_mcob(
+#'  conn = conn,
+#'  start_date = as.Date("2019-01-01"),
+#'  end_date = as.Date("2019-12-31"),
+#'  dp_cim10_codes_filter = c("A", "B")
+#' )
+#' # Extrait tous les séjours en 2019
+#' extract_stays_mcob(
+#'  conn = conn,
+#'  start_date = as.Date("2019-01-01"),
+#'  end_date = as.Date("2019-12-31")
+#' )
+#' }
 #' @export
 #' @family extract
 # nolint end
@@ -210,10 +210,19 @@ extract_stays_mcob <- function(
 
   start_year <- lubridate::year(start_date)
   end_year <- lubridate::year(end_date)
+  # pour récupérer les séjours à cheval sur 2 années sauf si c'est dans le futur
+  extra_year <- end_year + 1
+  pmsi_years <- start_year:end_year
+  if (extra_year <= lubridate::year(Sys.Date())) {
+    pmsi_years <- c(pmsi_years, extra_year)
+  } else {
+    extra_year <- NULL
+  }
+
   formatted_start_date <- format(start_date, "%Y-%m-%d")
   formatted_end_date <- format(end_date, "%Y-%m-%d")
 
-  hospital_stays_by_year <- purrr::map(start_year:end_year, function(year) {
+  hospital_stays_by_year <- purrr::map(pmsi_years, function(year) {
     formatted_year <- sprintf("%02d", year %% 100)
 
     t_mco_b <- tbl_oracle(conn, glue::glue("T_MCO{formatted_year}B"))

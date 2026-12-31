@@ -460,11 +460,18 @@ filter_pmsi_quality <- function(table, source, table_suffix, year) {
         FHO_RET == "0",
         PMS_RET == "0"
       )
+
+    dat_ret_first_year <- c(MCO = 2006, SSR = 2005, HAD = 2005, RIP = 2007)
+    if (year >= dat_ret_first_year[[source]]) {
+      table <- table |>
+        dplyr::filter(DAT_RET == "0")
+    }
+
     if (year >= 2013) {
       table <- table |>
-        dplyr::filter(DAT_RET == "0", COH_NAI_RET == "0", COH_SEX_RET == "0")
+        dplyr::filter(COH_NAI_RET == "0", COH_SEX_RET == "0")
     }
-    if (source %in% c("MCO", "SSR")) {
+    if (source == "MCO") {
       table <- table |>
         dplyr::filter(!(ETA_NUM %in% FINESS_DOUBLONS))
     }
@@ -474,12 +481,23 @@ filter_pmsi_quality <- function(table, source, table_suffix, year) {
         NIR_RET == "0",
         NAI_RET == "0",
         SEX_RET == "0",
-        ENT_DAT_RET == "0",
         IAS_RET == "0"
       )
+    if (source == "SSR" || year >= 2009) {
+      table <- table |>
+        dplyr::filter(ENT_DAT_RET == "0")
+    }
+    if (source == "MCO") {
+      table <- table |>
+        dplyr::filter(!(ETA_NUM %in% FINESS_DOUBLONS))
+    }
   } else if (table_suffix == "B" && source == "MCO") {
     table <- table |>
       dplyr::filter(!(GRG_GHM %like% "90%"))
+    if ("SEJ_TYP" %in% colnames(table)) {
+      table <- table |>
+        dplyr::filter(SEJ_TYP != "B" | is.na(SEJ_TYP))
+    }
   } else if (table_suffix == "B" && source == "SSR") {
     if (year >= 2013) {
       table <- table |>
@@ -494,6 +512,15 @@ filter_pmsi_quality <- function(table, source, table_suffix, year) {
     )
     table <- table |>
       dplyr::filter(dbplyr::sql(moi_ann_condition))
+  } else if (table_suffix == "RSA" && source == "RIP") {
+    if ("SEQ_IND" %in% colnames(table)) {
+      table <- table |>
+        dplyr::filter(SEQ_IND != "E" | is.na(SEQ_IND))
+    }
+    if (year >= 2015) {
+      table <- table |>
+        dplyr::filter(TYP_GEN_RSA == "0")
+    }
   }
   table
 }
@@ -665,4 +692,306 @@ residence_insee <- function(
         .before = BEN_RES_DPT
       )
   }
+}
+
+
+# nolint start
+#' Ecriture des requêtes et extraction périodique des tables
+#' @description
+#' Après plusieurs essais sur de longues périodes, il existe des difficultés à extraire
+#' les tables concernant de longues périodes (10-15 ans)
+#'
+#' Cette fonction va donc créer par période les requêtes sql nécessaire à l'extraction en utilisant
+#' les fonctions précédemment écrite
+#' Pour plus d'information concernant les extractions veuillez vous reporter à leur description,
+#' les fonctions actuellement prise en charge sont:
+#'  - [extract_ccam_acte_pmsi()]
+#'  - [extract_ccam_acte_dcir()]
+#'
+#' @param conn DBI connection. Une connexion à la base de données Oracle.
+#'
+#' @param start_date Date début de la période sur laquelle extraire les actes
+#'
+#' @param end_date Date fin de la période sur laquelle extraire les actes
+#'
+#' @param output_table_name character, nom de la table en sortie. son nom sera affecté du suffixe
+#' du paramètre suivant
+#'
+#' @param extraction list d'appel de fonction.
+#' Dans cet exemple 3 fonctions 'fun' seront appelé sur la période demandée avec les arguments 'args'
+#' le nom des tables extraites sera alors:
+#' - paste0("{output_table_name}_{ACTES_PMSI}")
+#' - paste0("{output_table_name}_{ACTES_DCIR}")
+#' - paste0("{output_table_name}_{SEJOURS_HTAP}")
+#'
+#' extractions = list(
+#'     ACTES_PMSI = list(
+#'       fun = extract_ccam_acte_pmsi,
+#'       args = list(code_actes = c("EQQF006"), ccam_source = c("MCO", "SSR"))
+#'     ),
+#'     ACTES_DCIR = list(
+#'       fun = extract_ccam_acte_dcir,
+#'       args = list(code_actes = c("EQQF006"))
+#'     ),
+#'     SEJOURS_HTAP = list(
+#'       fun = extract_stays_mcob,
+#'       args = list(dp_cim10_codes_filter = c("I270")),
+#'       par_annee = FALSE
+#'     )
+#'   )
+#' )
+#' Défaut à `NULL`
+#'
+#' @param patients_ids_filter data.frame (Optionnel). Un data.frame contenant
+#' les paires d'identifiants des patients pour lesquels les consultations
+#' doivent être extraites. Les colonnes de ce data.frame doivent être
+#' `BEN_IDT_ANO` et `BEN_NIR_PSA` (en majuscules). Les `BEN_NIR_PSA` doivent
+#' être tous les `BEN_NIR_PSA` associés aux "BEN_IDT_ANO" fournis. Si
+#' `patients_ids` n'est pas fourni, les consultations de tous les patients sont
+#' extraites. Défaut à `NULL`.
+#'
+#' @param exclude_same_sex_twins booléen pour supprimer les jumeaux de même sexe
+#' Dans cette fonction, si TRUE, alors affectera tous les appels !
+#' utile notamment si on veut faire des études PMSI - DCIR étant donné
+#' l'impossibilité de les différencier dans le PMSI
+#'
+#' @param recup_idt_ano booléen pour chosir ou non de récupérer les idt_ano des
+#' patients (non présents nativement dans le pmsi). Pour être juste nécessite
+#' exclusion des jumeaux de même sexe (indifférenciable dans le PMSI)
+#'
+#' @param overwrite Logical. Indique si la table `output_table_name`
+#' doit être écrasée dans le cas où elle existe déjà. Défaut à FALSE.
+#'
+#' @return list invisible des lazy tables crées durant le processus et un statut
+#' si une requête n'a pas fonctionnée
+#'
+#' @export
+#' @family utils
+# nolint end
+step_by_step_extraction <- function(
+  conn,
+  start_date,
+  end_date,
+  output_table_name,
+  extractions = NULL,
+  patients_ids_filter = NULL,
+  exclude_same_sex_twins = TRUE,
+  recup_idt_ano = TRUE,
+  overwrite = FALSE
+) {
+  stopifnot(
+    inherits(start_date, "Date"),
+    inherits(end_date, "Date"),
+    start_date <= end_date,
+    is.list(extractions),
+    length(extractions) > 0,
+    !is.null(names(extractions)),
+    all(names(extractions) != ""),
+    !anyDuplicated(names(extractions)),
+    all(vapply(extractions, function(x) is.function(x$fun), logical(1))),
+    is.logical(exclude_same_sex_twins),
+    is.logical(recup_idt_ano),
+    is.logical(overwrite)
+  )
+
+  output_tables <- names(extractions)
+  existing <- output_tables[
+    vapply(
+      output_tables,
+      function(t) {
+        DBI::dbExistsTable(
+          conn,
+          paste0("{output_table_name}_{t}")
+        )
+      },
+      logical(1)
+    )
+  ]
+  if (length(existing) > 0 && !overwrite) {
+    stop(glue::glue(
+      "Tables déjà présentes : {toString(existing)} ",
+      "(overwrite = TRUE pour les remplacer)."
+    ))
+  }
+
+  annees <- lubridate::year(start_date):lubridate::year(end_date)
+  periodes <- lapply(annees, function(an) {
+    c(
+      max(start_date, as.Date(sprintf("%d-01-01", an))),
+      min(end_date, as.Date(sprintf("%d-12-31", an)))
+    )
+  })
+
+  statut <- list()
+  table_creee <- stats::setNames(rep(FALSE, length(extractions)), output_tables)
+
+  send_function <- function(nom, periode, annee) {
+    extraction <- extractions[[nom]]
+    fun_args <- names(formals(extraction$fun))
+    call_args <- c(
+      list(conn = conn, start_date = periode[1], end_date = periode[2]),
+      extraction$args
+    )
+    if ("exclude_same_sex_twins" %in% fun_args) {
+      call_args$exclude_same_sex_twins <- FALSE
+    }
+    if ("recup_idt_ano" %in% fun_args) {
+      call_args$recup_idt_ano <- FALSE
+    }
+    if (!is.null(patients_ids_filter)) {
+      if ("patients_ids_filter" %in% fun_args) {
+        call_args$patients_ids_filter <- patients_ids_filter
+      } else {
+        stop("la fonction n'a pas d'argument de filtre patients")
+      }
+    }
+    resultat <- tryCatch(
+      {
+        query <- do.call(extraction$fun, call_args)
+        table_tmp <- paste0(nom, "_TMP")
+        if (!table_creee[[nom]]) {
+          create_table_from_query(conn, table_tmp, query, overwrite = TRUE)
+          table_creee[[nom]] <<- TRUE
+        } else {
+          insert_into_table_from_query(conn, table_tmp, query)
+        }
+        "ok"
+      },
+      error = function(e) conditionMessage(e)
+    )
+    ok <- identical(resultat, "ok")
+    cat(
+      format(Sys.time(), "%H:%M:%S"),
+      "-",
+      nom,
+      annee,
+      if (ok) "écrit" else paste("ERREUR :", resultat),
+      "\n",
+      file = stderr()
+    )
+    statut[[length(statut) + 1]] <<- data.frame(
+      table = nom,
+      annee = annee,
+      statut = if (ok) "ok" else "erreur",
+      message = if (ok) NA_character_ else resultat
+    )
+  }
+
+  for (i in seq_along(annees)) {
+    for (nom in output_tables) {
+      if (!isFALSE(extractions[[nom]]$par_annee)) {
+        send_function(nom, periodes[[i]], annees[i])
+      }
+    }
+  }
+  for (nom in output_tables) {
+    if (isFALSE(extractions[[nom]]$par_annee)) {
+      send_function(nom, c(start_date, end_date), "toute la période")
+    }
+  }
+
+  # ---- 2. doublons, jumeaux et BEN_IDT_ANO, table par table ----------------
+  # filtre patients : envoyé une fois pour retirer les jumeaux des tables qui
+  # n'ont que BEN_IDT_ANO
+  table_filtre <- NULL
+  if (!is.null(patients_ids_filter) && exclude_same_sex_twins) {
+    table_filtre <- paste0("TMP_FILTRE_", format(Sys.time(), "%Y%m%d_%H%M%S"))
+    DBI::dbWriteTable(
+      conn,
+      table_filtre,
+      unique(patients_ids_filter[, c("BEN_IDT_ANO", "BEN_NIR_PSA")]),
+      overwrite = TRUE
+    )
+  }
+
+  tables <- list()
+  for (nom in output_tables[table_creee]) {
+    table_tmp <- paste0(nom, "_TMP")
+    table_ben <- paste0(nom, "_BEN")
+    actes <- dplyr::tbl(conn, table_tmp) |>
+      dplyr::distinct()
+    colonnes <- colnames(actes)
+    pmsi <- "NIR_ANO_17" %in% colonnes
+    dcir <- all(c("BEN_NIR_PSA", "BEN_RNG_GEM") %in% colonnes)
+    besoin_ben <- (pmsi || dcir) &&
+      (exclude_same_sex_twins ||
+        (recup_idt_ano && !"BEN_IDT_ANO" %in% colonnes))
+    if (besoin_ben) {
+      patients <- if (pmsi) {
+        dplyr::distinct(actes, BEN_NIR_PSA = NIR_ANO_17)
+      } else {
+        dplyr::distinct(actes, BEN_NIR_PSA, BEN_RNG_GEM)
+      }
+      create_table_from_query(conn, table_ben, patients, overwrite = TRUE)
+    }
+
+    if (exclude_same_sex_twins) {
+      if (pmsi || dcir) {
+        jumeaux <- get_nir_same_sex_twins(
+          conn,
+          nir_filter = dplyr::tbl(conn, table_ben)
+        )
+        actes <- actes |>
+          dplyr::anti_join(
+            jumeaux,
+            by = if (pmsi) c("NIR_ANO_17" = "BEN_NIR_PSA") else "BEN_NIR_PSA"
+          )
+      } else if (!is.null(table_filtre) && "BEN_IDT_ANO" %in% colonnes) {
+        filtre <- dplyr::tbl(conn, table_filtre)
+        jumeaux <- filtre |>
+          dplyr::inner_join(
+            get_nir_same_sex_twins(conn, nir_filter = filtre),
+            by = "BEN_NIR_PSA"
+          ) |>
+          dplyr::distinct(BEN_IDT_ANO)
+        actes <- actes |>
+          dplyr::anti_join(jumeaux, by = "BEN_IDT_ANO")
+      }
+    }
+
+    if (recup_idt_ano && !"BEN_IDT_ANO" %in% colonnes && (pmsi || dcir)) {
+      if (pmsi) {
+        actes <- actes |>
+          dplyr::left_join(
+            retrieve_unique_idt_from_psa(
+              ben_table_name = table_ben,
+              conn = conn
+            ),
+            by = c("NIR_ANO_17" = "BEN_NIR_PSA")
+          ) |>
+          dplyr::relocate(BEN_IDT_ANO, .after = NIR_ANO_17)
+      } else {
+        actes <- actes |>
+          dplyr::left_join(
+            retrieve_unique_idt_from_psa(
+              ben_table_name = table_ben,
+              use_rng_gem = TRUE,
+              conn = conn
+            ),
+            by = c("BEN_NIR_PSA", "BEN_RNG_GEM")
+          ) |>
+          dplyr::relocate(BEN_IDT_ANO, .after = BEN_RNG_GEM)
+      }
+    }
+
+    create_table_from_query(conn, nom, actes, overwrite = TRUE)
+    DBI::dbRemoveTable(conn, table_tmp)
+    if (besoin_ben) {
+      DBI::dbRemoveTable(conn, table_ben)
+    }
+    cat(format(Sys.time(), "%H:%M:%S"), "-", nom, "écrite\n", file = stderr())
+    tables[[nom]] <- dplyr::tbl(conn, nom)
+  }
+  if (!is.null(table_filtre)) {
+    DBI::dbRemoveTable(conn, table_filtre)
+  }
+
+  statut <- do.call(rbind, statut)
+  if (any(statut$statut == "erreur")) {
+    warning(
+      "Des extractions ont échoué, voir `$statut` : ",
+      toString(unique(statut$table[statut$statut == "erreur"]))
+    )
+  }
+  invisible(list(tables = tables, statut = statut))
 }
